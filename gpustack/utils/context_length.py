@@ -115,16 +115,23 @@ def split_command_arguments(command: Optional[str]) -> List[str]:
 def has_explicit_context_length(
     backend_parameters: Optional[Sequence[str]],
     backend_family: Optional[str],
+    *,
+    tokenized: bool = False,
 ) -> bool:
     """Return True when CLI parameters already declare a context length."""
     aliases = get_context_length_param_aliases(backend_family)
     if not aliases or not backend_parameters:
         return False
-    return find_parameter(list(backend_parameters), aliases) is not None
+    return (
+        find_parameter(list(backend_parameters), aliases, tokenized=tokenized)
+        is not None
+    )
 
 
 def resolve_kv_cache_dtype_from_parameters(
     backend_parameters: Optional[Sequence[str]],
+    *,
+    tokenized: bool = False,
 ) -> Optional[str]:
     """Read an explicit KV cache dtype parameter if supplied."""
     if not backend_parameters:
@@ -132,6 +139,7 @@ def resolve_kv_cache_dtype_from_parameters(
     return find_last_parameter(
         list(backend_parameters),
         ["kv-cache-dtype", "kv_cache_dtype"],
+        tokenized=tokenized,
     )
 
 
@@ -172,17 +180,21 @@ def is_context_length_applicable(
         if CategoryEnum.LLM not in categories and not is_vllm_stt:
             return False
     if backend_family == BackendEnum.VLLM:
-        args = (
-            list(launch_args)
-            if launch_args is not None
-            else split_command_arguments(getattr(model, "run_command", None))
-            + list(getattr(model, "backend_parameters", None) or [])
-        )
-        if find_bool_parameter(args, ["omni"], last_wins=True):
+        if launch_args is not None:
+            args = list(launch_args)
+            args_tokenized = True
+        else:
+            args = split_command_arguments(getattr(model, "run_command", None)) + list(
+                getattr(model, "backend_parameters", None) or []
+            )
+            args_tokenized = False
+        if find_bool_parameter(
+            args, ["omni"], last_wins=True, tokenized=args_tokenized
+        ):
             return False
         # vLLM CLI flags override values inside --config <file.yaml>, and
         # evaluation cannot read worker-local YAML files.
-        if find_parameter(args, ["config"]) is not None:
+        if find_parameter(args, ["config"], tokenized=args_tokenized) is not None:
             return False
     return True
 
@@ -266,13 +278,14 @@ def _resolve_vllm_parallelism(
     executor_params: Optional[Sequence[str]] = None,
     *,
     strict: bool = False,
+    tokenized: bool = False,
 ) -> CandidateParallelism:
-    parsed = parse_user_parallelism(params, last_wins=True)
+    parsed = parse_user_parallelism(params, last_wins=True, tokenized=tokenized)
     pcp = max(1, parsed.pcp or 1)
-    if vllm_lb_mode(params) != "internal":
+    if vllm_lb_mode(params, tokenized=tokenized) != "internal":
         try:
             counts = list(per_node_gpus) if per_node_gpus else total_gpus
-            topology = managed_lb_parallelism(params, counts)
+            topology = managed_lb_parallelism(params, counts, tokenized=tokenized)
             return CandidateParallelism(topology.tp, topology.pp, topology.dp, pcp)
         except ValueError:
             if strict:
@@ -283,6 +296,7 @@ def _resolve_vllm_parallelism(
             backend,
             backend_version,
             image_name,
+            tokenized=tokenized and executor_params is None,
         )
         if executor == "mp":
             try:
@@ -317,16 +331,26 @@ def _resolve_sglang_parallelism(
     params: List[str],
     total_gpus: int,
     per_node_gpus: Optional[Sequence[int]],
+    *,
+    tokenized: bool = False,
 ) -> CandidateParallelism:
-    dp_raw = find_last_int_parameter(params, ["data-parallel-size", "dp-size", "dp"])
+    dp_raw = find_last_int_parameter(
+        params, ["data-parallel-size", "dp-size", "dp"], tokenized=tokenized
+    )
     attn_dp_raw = find_last_int_parameter(
-        params, ["attn-dp-size", "attention-data-parallel-size"]
+        params,
+        ["attn-dp-size", "attention-data-parallel-size"],
+        tokenized=tokenized,
     )
     enable_dp_attention = find_bool_parameter(
-        params, ["enable-dp-attention"], last_wins=True
+        params, ["enable-dp-attention"], last_wins=True, tokenized=tokenized
     )
-    pp_raw = find_last_int_parameter(params, ["pp-size", "pipeline-parallel-size"])
-    tp_raw = find_last_int_parameter(params, ["tp-size", "tensor-parallel-size", "tp"])
+    pp_raw = find_last_int_parameter(
+        params, ["pp-size", "pipeline-parallel-size"], tokenized=tokenized
+    )
+    tp_raw = find_last_int_parameter(
+        params, ["tp-size", "tensor-parallel-size", "tp"], tokenized=tokenized
+    )
 
     dp_flag = max(1, dp_raw or 1)
     attn_dp_flag = max(1, attn_dp_raw or 1)
@@ -361,12 +385,14 @@ def _resolve_sglang_parallelism(
 
 
 def placement_parallelism(
-    model, family: str, counts: List[int]
+    model, family: str, counts: List[int], *, tokenized: bool = False
 ) -> CandidateParallelism:
     """Resolve the full launch shape before context sizing clamps it to capacity."""
     params = model.backend_parameters or []
     if family == BackendEnum.SGLANG:
-        return _resolve_sglang_parallelism(params, sum(counts), counts)
+        return _resolve_sglang_parallelism(
+            params, sum(counts), counts, tokenized=tokenized
+        )
     return _resolve_vllm_parallelism(
         params,
         sum(counts),
@@ -375,6 +401,7 @@ def placement_parallelism(
         model.backend_version,
         model.image_name,
         strict=True,
+        tokenized=tokenized,
     )
 
 
@@ -388,6 +415,7 @@ def resolve_candidate_parallelism(
     backend_version: Optional[str] = None,
     image_name: Optional[str] = None,
     executor_parameters: Optional[Sequence[str]] = None,
+    tokenized: bool = False,
 ) -> Tuple[int, int, int]:
     """Resolve ``(attn_tp_size, pp_size, weight_mp_size)`` for ``num_gpus`` cards.
 
@@ -406,9 +434,12 @@ def resolve_candidate_parallelism(
             backend_version,
             image_name,
             executor_params=executor_parameters,
+            tokenized=tokenized,
         )
     elif backend_family == BackendEnum.SGLANG:
-        layout = _resolve_sglang_parallelism(params, total_gpus, per_node_gpus)
+        layout = _resolve_sglang_parallelism(
+            params, total_gpus, per_node_gpus, tokenized=tokenized
+        )
     else:
         return total_gpus, 1, total_gpus
 
@@ -424,6 +455,8 @@ def resolve_candidate_parallelism(
 def _explicit_memory_utilization(
     backend_parameters: Optional[Sequence[str]],
     backend_family: Optional[str],
+    *,
+    tokenized: bool = False,
 ) -> Optional[float]:
     """Read an explicit GPU memory utilization fraction if declared in CLI args."""
     if not backend_parameters:
@@ -434,7 +467,7 @@ def _explicit_memory_utilization(
         aliases = ["mem-fraction-static", "mem_fraction_static"]
     else:
         return None
-    raw = find_last_parameter(list(backend_parameters), aliases)
+    raw = find_last_parameter(list(backend_parameters), aliases, tokenized=tokenized)
     if raw is None:
         return None
     try:
@@ -449,9 +482,13 @@ def _explicit_memory_utilization(
 def _resolve_memory_utilization(
     backend_parameters: Optional[Sequence[str]],
     backend_family: Optional[str],
+    *,
+    tokenized: bool = False,
 ) -> float:
     """Resolve the engine's GPU memory utilization fraction for raw slice VRAM."""
-    explicit = _explicit_memory_utilization(backend_parameters, backend_family)
+    explicit = _explicit_memory_utilization(
+        backend_parameters, backend_family, tokenized=tokenized
+    )
     return explicit if explicit is not None else 0.9
 
 
@@ -534,6 +571,8 @@ def _parse_vllm_byte_size(raw: Optional[str]) -> Optional[int]:
 def _explicit_kv_cache_memory_bytes(
     backend_parameters: Optional[Sequence[str]],
     backend_family: Optional[str],
+    *,
+    tokenized: bool = False,
 ) -> Optional[int]:
     """Read vLLM's explicit ``--kv-cache-memory-bytes`` pool budget when set."""
     if backend_family != BackendEnum.VLLM or not backend_parameters:
@@ -541,6 +580,7 @@ def _explicit_kv_cache_memory_bytes(
     raw = find_last_parameter(
         list(backend_parameters),
         ["kv-cache-memory-bytes", "kv_cache_memory_bytes"],
+        tokenized=tokenized,
     )
     return _parse_vllm_byte_size(raw)
 
@@ -568,6 +608,7 @@ def estimate_available_kv_bytes_per_gpu(
     workers: Optional[Sequence[Any]] = None,
     executor_parameters: Optional[Sequence[str]] = None,
     is_llm: bool = True,
+    tokenized: bool = False,
 ) -> Tuple[Optional[int], int, int]:
     """Estimate per-GPU KV cache memory budget and return ``(kv_bytes, tp, pp)``.
 
@@ -589,6 +630,7 @@ def estimate_available_kv_bytes_per_gpu(
         backend_version=backend_version,
         image_name=image_name,
         executor_parameters=executor_parameters,
+        tokenized=tokenized,
     )
 
     model_parallel_size = max(1, weight_mp_size)
@@ -598,13 +640,17 @@ def estimate_available_kv_bytes_per_gpu(
         # than utilization-adjusted VRAM, so apply the engine's fraction here.
         limiting_gpu_vram = int(
             limiting_gpu_vram
-            * _resolve_memory_utilization(backend_parameters, backend_family)
+            * _resolve_memory_utilization(
+                backend_parameters, backend_family, tokenized=tokenized
+            )
         )
     else:
         # Selectors only inspect model.backend_parameters for utilization flags.
         # When run_command specifies a tighter utilization, clamp against the
         # physical GPU total so KV sizing does not budget at the selector's 0.9.
-        explicit_util = _explicit_memory_utilization(backend_parameters, backend_family)
+        explicit_util = _explicit_memory_utilization(
+            backend_parameters, backend_family, tokenized=tokenized
+        )
         if explicit_util is not None:
             min_physical_total = _candidate_min_physical_gpu_total(
                 candidate, workers=workers
@@ -615,7 +661,7 @@ def estimate_available_kv_bytes_per_gpu(
                 )
 
     explicit_kv_bytes = _explicit_kv_cache_memory_bytes(
-        backend_parameters, backend_family
+        backend_parameters, backend_family, tokenized=tokenized
     )
 
     env_vram_claim = _parse_env_vram_claim(env)
@@ -729,13 +775,18 @@ _VLLM_ENABLE_HYBRID_FLAGS = (
 
 def _vllm_explicit_disable_hybrid_kv_cache_manager(
     params: Sequence[str],
+    *,
+    tokenized: bool = False,
 ) -> Optional[bool]:
     """Return True/False when vLLM's hybrid KV manager flag is explicitly set, else None."""
     if not params:
         return None
-    flat: List[str] = []
-    for item in params:
-        flat.extend(split_command_arguments(item))
+    if tokenized:
+        flat = list(params)
+    else:
+        flat = []
+        for item in params:
+            flat.extend(split_command_arguments(item))
     result: Optional[bool] = None
     i = 0
     while i < len(flat):
@@ -771,6 +822,8 @@ def _resolve_kv_cache_mode(
     backend_family: Optional[str],
     env: Optional[Mapping[str, Any]],
     backend_parameters: Optional[Sequence[str]],
+    *,
+    tokenized: bool = False,
 ) -> Tuple[bool, bool, bool, bool]:
     """Return ``(use_mla, allow_pure_sliding, allow_hybrid_sliding, allow_chunked)``.
 
@@ -792,7 +845,9 @@ def _resolve_kv_cache_mode(
         return use_mla, False, False, False
 
     if backend_family == BackendEnum.VLLM:
-        explicit_disable = _vllm_explicit_disable_hybrid_kv_cache_manager(params)
+        explicit_disable = _vllm_explicit_disable_hybrid_kv_cache_manager(
+            params, tokenized=tokenized
+        )
         allow_hybrid_sliding = explicit_disable is not True
         allow_chunked = explicit_disable is False
         return use_mla, True, allow_hybrid_sliding, allow_chunked
@@ -1125,6 +1180,7 @@ def estimate_request_kv_cache_bytes_per_gpu(
     backend_family: Optional[str] = None,
     env: Optional[Mapping[str, Any]] = None,
     backend_parameters: Optional[Sequence[str]] = None,
+    tokenized: bool = False,
 ) -> Optional[int]:
     """Estimate single-request KV cache bytes per GPU at ``seq_len``.
 
@@ -1145,7 +1201,9 @@ def estimate_request_kv_cache_bytes_per_gpu(
         return 0
 
     use_mla, allow_pure_sliding, allow_hybrid_sliding, allow_chunked = (
-        _resolve_kv_cache_mode(backend_family, env, backend_parameters)
+        _resolve_kv_cache_mode(
+            backend_family, env, backend_parameters, tokenized=tokenized
+        )
     )
     dtype_bytes = _resolve_kv_dtype_bytes(
         text_config, kv_cache_dtype, fallback_config=pretrained_config
@@ -1204,6 +1262,7 @@ def recommend_context_length(
     backend_family: Optional[str] = None,
     env: Optional[Mapping[str, Any]] = None,
     backend_parameters: Optional[Sequence[str]] = None,
+    tokenized: bool = False,
 ) -> Optional[int]:
     """Select the recommended default context length for a model deployment.
 
@@ -1243,6 +1302,7 @@ def recommend_context_length(
             backend_family=backend_family,
             env=env,
             backend_parameters=backend_parameters,
+            tokenized=tokenized,
         )
         if req_kv is None:
             return min(native_max, fallback)
@@ -1268,6 +1328,7 @@ def recommend_context_length(
             backend_family=backend_family,
             env=env,
             backend_parameters=backend_parameters,
+            tokenized=tokenized,
         )
         if req_kv is None:
             return None

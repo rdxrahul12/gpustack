@@ -560,6 +560,62 @@ async def test_apply_context_length_evaluation_honors_explicit_run_command(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "run_command,expected_flag",
+    [
+        (
+            'vllm serve {{model_path}} --response-role="users assistant"',
+            "--max-model-len=32768",
+        ),
+        (
+            'vllm serve {{model_path}} --response-role="user\'s assistant"',
+            "--max-model-len=32768",
+        ),
+        (
+            'vllm serve {{model_path}} --response-role="assistant --max-model-len=8192"',
+            "--max-model-len=32768",
+        ),
+        (
+            'vllm serve {{model_path}} --response-role="assistant --config demo"',
+            "--max-model-len=32768",
+        ),
+        (
+            'vllm serve {{model_path}} --response-role="assistant" --max-model-len=8192',
+            None,
+        ),
+    ],
+)
+async def test_apply_context_length_evaluation_treats_quoted_run_command_values_as_values(
+    run_command, expected_flag
+):
+    cfg = _fake_config(max_pos=131072, layers=32, kv_heads=8, head_dim=128)
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/llama-8b-fp8",
+        backend=BackendEnum.VLLM,
+        categories=[CategoryEnum.LLM],
+        run_command=run_command,
+        backend_parameters=None,
+    )
+    result = ModelEvaluationResult()
+
+    await evaluator._apply_context_length_evaluation(
+        model=model,
+        result=result,
+        candidate=_candidate(vram_gib=24, weight_gib=8.5, pretrained_config=cfg),
+        candidates_by_role=None,
+        user_supplied_backend_parameters=False,
+        backend_families={},
+    )
+
+    if expected_flag is None:
+        assert result.default_spec is None
+    else:
+        assert result.default_spec is not None
+        assert result.default_spec.backend_parameters == [expected_flag]
+
+
+@pytest.mark.asyncio
 async def test_apply_context_length_evaluation_honors_backend_version_run_command(
     monkeypatch,
 ):
